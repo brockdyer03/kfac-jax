@@ -17,7 +17,8 @@ import dataclasses
 import functools
 import inspect
 import itertools
-from typing import Any, Callable, Iterator, Sequence, TypeVar
+from typing import Any, TypeVar
+from collections.abc import Callable, Iterator, Sequence
 
 import jax
 import jax.numpy as jnp

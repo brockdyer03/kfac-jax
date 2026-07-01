@@ -13,7 +13,8 @@
 # limitations under the License.
 """K-FAC optimized functions for patches second moment(PSM) computation."""
 import functools
-from typing import Sequence, TypeVar
+from typing import TypeVar
+from collections.abc import Sequence
 
 import jax
 from jax import interpreters

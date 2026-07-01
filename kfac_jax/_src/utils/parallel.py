@@ -13,7 +13,8 @@
 # limitations under the License.
 """K-FAC utilities for multi-device execution."""
 import functools
-from typing import Any, Callable, Sequence
+from typing import Any
+from collections.abc import Callable, Sequence
 
 import jax
 from jax import lax

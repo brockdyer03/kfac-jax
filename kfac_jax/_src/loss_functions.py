@@ -13,7 +13,8 @@
 # limitations under the License.
 """"K-FAC loss functions objects, tags and registration functions."""
 import abc
-from typing import Sequence, Any
+from typing import Any
+from collections.abc import Sequence
 
 import distrax
 import jax

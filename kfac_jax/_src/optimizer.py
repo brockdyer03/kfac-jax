@@ -15,7 +15,8 @@
 """The kfac_jax optimizer (supporting K-FAC and other methods)."""
 
 import functools
-from typing import Any, Callable, Generic, Iterator, Sequence
+from typing import Any, Generic
+from collections.abc import Callable, Iterator, Sequence
 from absl import logging
 
 import jax
@@ -782,6 +783,7 @@ class Optimizer(utils.WithStagedMethods):
   def _setup_func_args_and_rng(
       self,
       params: Params,
+      static_args: Any,
       rng: PRNGKey,
       batch: Batch,
       func_state: FuncState | None,
@@ -802,6 +804,7 @@ class Optimizer(utils.WithStagedMethods):
         params=params,
         func_state=func_state,
         rng=func_rng,
+        static_args=static_args,
         batch=batch,
         has_state=self._value_func_has_state,
         has_rng=self._value_func_has_rng,
@@ -1016,11 +1019,12 @@ class Optimizer(utils.WithStagedMethods):
 
     return loss
 
-  @utils.staged
+  @functools.partial(utils.staged, static_argnums=[2])
   def _init(
       self,
       params: Params,
       rng: PRNGKey,
+      static_args: Any,
       batch: Batch,
       func_state: FuncState | None = None,
   ) -> State:
@@ -1037,6 +1041,7 @@ class Optimizer(utils.WithStagedMethods):
                 params=params,
                 func_state=func_state,
                 rng=rng,
+                static_args=static_args,
                 batch=self._batch_process_func(batch),
                 has_state=self._value_func_has_state,
                 has_rng=self._value_func_has_rng,
@@ -1057,6 +1062,7 @@ class Optimizer(utils.WithStagedMethods):
       params: Params,
       rng: PRNGKey,
       batch: Batch,
+      static_args: Any | None = None,
       func_state: FuncState | None = None,
   ) -> State:
     """Initializes the optimizer and returns the appropriate optimizer state.
@@ -1084,12 +1090,24 @@ class Optimizer(utils.WithStagedMethods):
     """
 
     if not self.finalized:
-      self.finalize(params, rng, batch, func_state)
+      self.finalize(
+      params=params,
+      rng=rng,
+      static_args=static_args,
+      batch=batch,
+      func_state=func_state
+    )
 
     # Check that mask_out_unregularized_params works as intended.
-    _ = self._maybe_mask_out_unregularized_parameters(params, log_paths=True)
+    _ = self._maybe_mask_out_unregularized_parameters(params=params, log_paths=True)
 
-    return self._init(params, rng, batch, func_state)
+    return self._init(
+      params=params,
+      rng=rng,
+      static_args=static_args,
+      batch=batch,
+      func_state=func_state
+    )
 
   @functools.partial(utils.staged, donate_argnums=[1, 3, 5])  # pytype: disable=wrong-arg-types
   def _burnin(
@@ -1168,12 +1186,13 @@ class Optimizer(utils.WithStagedMethods):
     return state, func_state
 
   @functools.partial(
-      utils.staged, donate_argnums=(0, 1, 4), static_argnums=(8, 9))
+      utils.staged, donate_argnums=(0, 1, 5), static_argnums=(2, 9, 10))
   @utils.auto_scope_method
   def _step(
       self,
       params: Params,
       state: State,
+      static_args: Any,
       rng: Array,
       batch: Batch,
       func_state: FuncState | None,
@@ -1196,7 +1215,7 @@ class Optimizer(utils.WithStagedMethods):
          state.step_counter, state.data_seen)
 
     func_args, rng = self._setup_func_args_and_rng(
-        params, rng, batch, func_state)
+        params, static_args, rng, batch, func_state)
 
     # Update curvature estimate
     if should_update_estimate_curvature:
@@ -1361,6 +1380,7 @@ class Optimizer(utils.WithStagedMethods):
       self,
       params: Params,
       state: State,
+      static_args: Any,
       rng: PRNGKey,
       data_iterator: Iterator[Batch] | None = None,
       batch: Batch | None = None,
@@ -1386,6 +1406,7 @@ class Optimizer(utils.WithStagedMethods):
     Args:
       params: The current parameters of the model.
       state: The current state of the optimizer.
+      static_args: Static arguments passed to the (optimized) function
       rng: A Jax PRNG key. Should be different for each iteration, each host,
         and for each slice in the leading axis (i.e. corresponding to devices)
         when ``multi_device`` is ``True``.
@@ -1468,7 +1489,7 @@ class Optimizer(utils.WithStagedMethods):
     should_update_damping = self._should_update_damping(step_counter_int)
 
     return self._step(
-        params, state, rng, batch, func_state, learning_rate, momentum, damping,
+        params, state, static_args, rng, batch, func_state, learning_rate, momentum, damping,
         should_update_estimate_curvature, should_update_damping)
 
   def _calibrate_initial_damping(
@@ -1869,6 +1890,7 @@ def make_func_args(
     params: Params,
     func_state: FuncState | None,
     rng: PRNGKey | None,
+    static_args: Any,
     batch: Batch,
     has_state: bool,
     has_rng: bool,
@@ -1885,6 +1907,7 @@ def make_func_args(
     func_state: The function state, if ``has_state`` is ``True``, ``None``
       otherwise.
     rng: The PRNG, if ``has_rng`` is ``True``, ``None`` otherwise.
+    static_args: Static arguments passed to the function
     batch: The batch of data.
     has_state: Whether the function has a function state.
     has_rng: Whether the function uses an rng.
@@ -1898,17 +1921,19 @@ def make_func_args(
   if has_rng and rng is None:
     raise ValueError("`rng=None`, but argument `has_rng=True`.")
 
+  # make sure static_args is always the third returned argument
+  # this is important for filtering static arguments out of jaxpr
   if not has_state and not has_rng:
-    return params, batch
+    return params, batch, static_args
 
   elif not has_rng:
-    return params, func_state, batch
+    return params, func_state, static_args, batch
 
   elif not has_state:
-    return params, rng, batch
+    return params, rng, static_args, batch
 
   else:
-    return params, func_state, rng, batch
+    return params, func_state, static_args, rng, batch
 
 
 def extract_func_outputs(

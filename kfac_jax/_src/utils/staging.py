@@ -16,7 +16,8 @@
 import functools
 import inspect
 import operator
-from typing import Any, Callable, Sequence
+from typing import Any
+from collections.abc import Callable, Sequence
 
 import jax
 from jax import lax

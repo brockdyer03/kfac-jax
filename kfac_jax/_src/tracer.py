@@ -16,7 +16,8 @@ from collections.abc import Iterable
 import dataclasses
 import functools
 import itertools
-from typing import Any, Callable, Generic, Sequence, TypeVar
+from typing import Any, Generic, TypeVar
+from collections.abc import Callable, Sequence
 
 from absl import logging
 import jax
@@ -88,7 +89,10 @@ JaxprOrClosedJaxpr = jex.core.Jaxpr | jex.core.ClosedJaxpr
 
 def shape_and_type(x: Array) -> tuple[Shape, jnp.dtype]:
   """Returns the shape and type of the given array."""
-  return x.shape, x.dtype
+  if type(x) == int:
+    return (), int
+  else:
+    return x.shape, x.dtype
 
 
 def make_cache_key(

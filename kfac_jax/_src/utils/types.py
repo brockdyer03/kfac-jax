@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """K-FAC annotation types and general tree operations."""
-from typing import Callable, Mapping, Sequence, TypeVar
+from typing import TypeVar
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp

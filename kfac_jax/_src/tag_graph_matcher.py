@@ -18,7 +18,8 @@ import dataclasses
 import functools
 import itertools
 import pprint
-from typing import Any, Callable, Mapping, Sequence, Set, TypeVar, TYPE_CHECKING
+from typing import Any, TypeVar, TYPE_CHECKING
+from collections.abc import Callable, Mapping, Sequence, Set
 
 from absl import logging
 import immutabledict

@@ -14,7 +14,8 @@
 """K-FAC losses and layers tagging Jax primitives."""
 import dataclasses
 import functools
-from typing import Any, Generic, Sequence, TypeVar
+from typing import Any, Generic, TypeVar
+from collections.abc import Sequence
 
 import jax
 import jax.extend as jex

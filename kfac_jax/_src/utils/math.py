@@ -14,7 +14,8 @@
 """K-FAC utilities for various mathematical operations."""
 import functools
 import string
-from typing import Callable, Iterable, Sequence, TypeVar
+from typing import TypeVar
+from collections.abc import Callable, Iterable, Sequence
 
 import jax
 from jax import lax
