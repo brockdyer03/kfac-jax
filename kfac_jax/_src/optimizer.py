@@ -22,12 +22,15 @@ from absl import logging
 import jax
 from jax import lax
 import jax.numpy as jnp
+import optax
+
 from kfac_jax._src import curvature_estimator
 from kfac_jax._src import utils
 from typing_extensions import Self
 
 
 # Types for annotation
+ArrayTree = utils.ArrayTree
 Array = utils.Array
 PRNGKey = utils.PRNGKey
 Numeric = utils.Numeric
@@ -109,6 +112,7 @@ class Optimizer(utils.WithStagedMethods):
       data_seen: The number of training cases that the optimizer has processed.
       step_counter: An integer giving the current step number :math:`t`.
     """
+    optax_state: ArrayTree
     velocities: Params
     estimator_state: BlockDiagonalCurvature.State
     damping: Array
@@ -132,6 +136,7 @@ class Optimizer(utils.WithStagedMethods):
       value_func_has_aux: bool = False,
       value_func_has_state: bool = False,
       value_func_has_rng: bool = False,
+      internal_optimizer = None,
       value_func_for_estimator: ValueFunc | None = None,
       use_adaptive_learning_rate: bool = False,
       learning_rate_schedule: ScheduleType | None = None,
@@ -153,7 +158,12 @@ class Optimizer(utils.WithStagedMethods):
       precon_damping_schedule: ScheduleType | None = None,
       use_step_rejection: bool = False,
       reject_damping_increase_factor: float = 1.0,
+      norm_constraint_mode = 'fisher_scaled',
       norm_constraint: Numeric | None = None,
+      scale_nc_by_std_dev: bool = False,
+      min_clip_nc: Numeric | None = 3.0,
+      max_clip_nc: Numeric | None = 8.0,
+      scale_by_std_deviation: bool = False,
       num_burnin_steps: int = 10,
       estimation_mode: str | None = None,
       custom_estimator_ctor: (
@@ -494,6 +504,8 @@ class Optimizer(utils.WithStagedMethods):
       raise ValueError("num_burnin_steps must be > 0 if "
                        "use_initial_damping_calibration is True.")
 
+    # Flip input gradients to internal optimizer, because kfac will return param-deltas (~= -gradient)
+    self._internal_optimizer = optax.chain(optax.scale(-1), internal_optimizer or optax.sgd(learning_rate_schedule))
     self._value_and_grad_func = value_and_grad_func
     self._value_func_has_aux = value_func_has_aux
     self._value_func_has_state = value_func_has_state
@@ -531,7 +543,12 @@ class Optimizer(utils.WithStagedMethods):
     self._use_step_rejection = use_step_rejection
     self._reject_damping_increase_factor = reject_damping_increase_factor
 
+    self._norm_constraint_mode = norm_constraint_mode
     self._norm_constraint = norm_constraint
+    self._scale_nc_by_std_dev = scale_nc_by_std_dev
+    self._min_clip_nc = min_clip_nc
+    self._max_clip_nc = max_clip_nc
+    self._scale_by_std_deviation = scale_by_std_deviation
     self._num_burnin_steps = num_burnin_steps
     self._curvature_ema = curvature_ema
     if curvature_update_period > inverse_update_period:
@@ -662,16 +679,9 @@ class Optimizer(utils.WithStagedMethods):
 
   def _should_update_inverse_cache(self, state: State) -> Array | bool:
     """Whether at the current step the optimizer should update the inverse curvature approximation."""
-    return self._use_cached_inverses and (
-        state.step_counter % self._inverse_update_period == 0)
-
-  def _should_sync_estimator(self, state: State) -> Array | bool:
-    """Whether at the current step the optimizer should update the inverse curvature approximation."""
-
-    if self._use_cached_inverses:
-      return self._should_update_inverse_cache(state)
-
-    return True
+    if self._inverse_update_period == 1:
+      return True
+    return state.step_counter % self._inverse_update_period == 0
 
   @functools.partial(utils.staged, static_argnums=1)
   def _rng_split(self, rng: PRNGKey, num: int) -> tuple[Array, ...]:
@@ -891,47 +901,57 @@ class Optimizer(utils.WithStagedMethods):
 
     return state
 
-  @functools.partial(utils.staged, static_argnums=3)
+  # @functools.partial(utils.staged, static_argnums=3)
+  @utils.staged
   def _compute_preconditioned_gradient(
       self,
       state: State,
       grads: Params,
+      coefficient: Array | None,
       precon_damping: Array,
+      norm_constraint,
       can_distribute: bool = True,
-  ) -> Params:
+  ) -> tuple[Params, Array | None]:
     """Computes the preconditioned gradient."""
 
-    return self._estimator.multiply_matpower(
+    preconditioned_grads = self._estimator.multiply_inverse(
         state=state.estimator_state,
         parameter_structured_vector=grads,
         identity_weight=self._l2_reg + precon_damping,
-        power=self._precon_power,
         exact_power=self._use_exact_inverses,
         use_cached=self._use_cached_inverses,
         pmap_axis_name=self.pmap_axis_name if can_distribute else None,
         norm_to_scale_identity_weight_per_block=self._norm_to_scale_identity_weight_per_block,
     )
 
-  @utils.staged
-  def _maybe_apply_norm_constraint(
-      self, grads: Params, preconditioned_grads: Params, coefficient: Array
-  ) -> tuple[Params, Params | None]:
-    """Scales precon grad to have curvature-weighted norm <= norm_constraint."""
+    norm_constraint_factor = None
+    if self._norm_constraint:
+      assert not self._use_adaptive_learning_rate
+      assert coefficient is not None
 
-    if self._norm_constraint is None:
-      return preconditioned_grads, None
+      if self._norm_constraint_mode == 'fisher':
+        sq_norm_grads = utils.inner_product(preconditioned_grads, grads)
+      elif self._norm_constraint_mode == 'fisher_scaled':
+        sq_norm_grads = utils.inner_product(preconditioned_grads, grads)
+        sq_norm_grads = sq_norm_grads * coefficient ** 2
+      elif self._norm_constraint_mode == 'precond_grad':
+        sq_norm_grads = utils.inner_product(preconditioned_grads, preconditioned_grads)
+      elif self._norm_constraint_mode == 'precond_grad_scaled':
+        sq_norm_grads = utils.inner_product(preconditioned_grads, preconditioned_grads)
+        sq_norm_grads = sq_norm_grads * coefficient ** 2
+      else:
+        raise ValueError(f"Unknown norm_constraint_mode: {self._norm_constraint_mode}")
 
-    assert not self._use_adaptive_learning_rate
+      # We need to sync the norms here, because reduction can be
+      # non-deterministic. They specifically are on GPUs by default for better
+      # performance. Hence although grads and preconditioned_grads are synced,
+      # the inner_product operation can still produce different answers on
+      # different devices.
+      sq_norm_grads = utils.pmean_if_pmap(sq_norm_grads, self.pmap_axis_name)
+      norm_constraint_factor = jnp.sqrt(norm_constraint / sq_norm_grads)
+      preconditioned_grads = utils.scalar_mul(preconditioned_grads, jnp.minimum(norm_constraint_factor, 1))
 
-    sq_norm_grads = utils.inner_product(preconditioned_grads, grads)
-    sq_norm_scaled_grads = sq_norm_grads * coefficient ** 2
-
-    max_coefficient = jnp.sqrt(self._norm_constraint / sq_norm_scaled_grads)
-    coefficient = jnp.minimum(max_coefficient, 1)
-
-    precon_grad = utils.scalar_mul(preconditioned_grads, coefficient)
-
-    return precon_grad, sq_norm_scaled_grads
+    return preconditioned_grads, norm_constraint_factor
 
   def _compute_quad_change_for_damping_adapt(
       self,
@@ -1034,6 +1054,7 @@ class Optimizer(utils.WithStagedMethods):
     # these are just dummy values used to perform the tracing.
 
     return Optimizer.State(
+        optax_state=self._internal_optimizer.init(params),
         velocities=jax.tree_util.tree_map(jnp.zeros_like, params),
         estimator_state=self._estimator.init(
             rng=rng,
@@ -1090,24 +1111,9 @@ class Optimizer(utils.WithStagedMethods):
     """
 
     if not self.finalized:
-      self.finalize(
-      params=params,
-      rng=rng,
-      static_args=static_args,
-      batch=batch,
-      func_state=func_state
-    )
+      self.finalize(params, rng, static_args, batch, func_state)
 
-    # Check that mask_out_unregularized_params works as intended.
-    _ = self._maybe_mask_out_unregularized_parameters(params=params, log_paths=True)
-
-    return self._init(
-      params=params,
-      rng=rng,
-      static_args=static_args,
-      batch=batch,
-      func_state=func_state
-    )
+    return self._init(params, rng, static_args, batch, func_state)
 
   @functools.partial(utils.staged, donate_argnums=[1, 3, 5])  # pytype: disable=wrong-arg-types
   def _burnin(
@@ -1119,7 +1125,6 @@ class Optimizer(utils.WithStagedMethods):
       func_state: FuncState | None,
       damping: Array | None,
       accumulator: utils.MultiChunkAccumulator,
-      sync: Array | bool,
   ) -> tuple[State, utils.MultiChunkAccumulator]:
     """A single burnin step, updating only the curvature estimate."""
 
@@ -1142,7 +1147,6 @@ class Optimizer(utils.WithStagedMethods):
         ema_old=1.0,
         ema_new=1.0,
         precon_damping=precon_damping,
-        sync=sync,
     )
 
     # Optionally update func_state
@@ -1168,25 +1172,23 @@ class Optimizer(utils.WithStagedMethods):
     """Runs all burnin steps required."""
 
     if num_steps > 0:
-
       rng = self._rng_split(rng, num_steps)
 
       accumulator = utils.MultiChunkAccumulator.zeros_like(
           func_state, self.multi_device)
 
-      for i, rng_i in enumerate(rng):
+      for rng_i in rng:
         batch = next(data_iterator)
 
         state, accumulator = self._burnin(
-            params, state, rng_i, batch, func_state, damping, accumulator,
-            i == num_steps - 1)
+            params, state, rng_i, batch, func_state, accumulator)
 
       func_state = accumulator.value_and_clear()
 
     return state, func_state
 
   @functools.partial(
-      utils.staged, donate_argnums=(0, 1, 5), static_argnums=(2, 9, 10))
+      utils.staged, static_argnums=(2, 9, 10), donate_argnums=(1, 5))
   @utils.auto_scope_method
   def _step(
       self,
@@ -1226,7 +1228,9 @@ class Optimizer(utils.WithStagedMethods):
           ema_old=self._curvature_ema,
           ema_new=1.0,
           precon_damping=precon_damping,
-          sync=self._should_sync_estimator(state),
+          sync=self._should_update_inverse_cache(
+            state
+          ),  # sync curvature estimates only before inverses are updated.
       )
 
     del rng  # should not be used after this point!
@@ -1241,17 +1245,19 @@ class Optimizer(utils.WithStagedMethods):
     # Update the inverse curvature
     state = self._maybe_update_inverse_cache(state, precon_damping)
 
+    if self._scale_nc_by_std_dev:
+        norm_constraint = jnp.clip(self._norm_constraint / jnp.sqrt(aux['E_var']), self._min_clip_nc, self._max_clip_nc)
+    else:
+        norm_constraint = self._norm_constraint
+
     # Compute proposed directions
-    preconditioned_gradient = self._compute_preconditioned_gradient(
-        state, grads, precon_damping
+    preconditioned_gradient, norm_constraint_factor = (
+        self._compute_preconditioned_gradient(state, grads, learning_rate,
+                                              damping, norm_constraint)
     )
 
-    # constrain the norms
-    preconditioned_gradient, scaled_grad_norm_sq = (
-        self._maybe_apply_norm_constraint(
-            grads, preconditioned_gradient, learning_rate,
-        )
-    )
+    if self._scale_by_std_deviation:
+      preconditioned_gradient = utils.scalar_mul(preconditioned_gradient, jnp.minimum(1 / jnp.sqrt(aux['E_var']), 1))
 
     vectors = (preconditioned_gradient, state.velocities)
 
@@ -1269,6 +1275,7 @@ class Optimizer(utils.WithStagedMethods):
 
     # Compute the parameter update (delta)
     delta = self._weighted_sum_of_objects(vectors, coefficients)
+    delta, state.optax_state = self._internal_optimizer.update(delta, state.optax_state, params)
 
     # Update parameters
     new_params = jax.tree_util.tree_map(jnp.add, params, delta)
@@ -1337,7 +1344,6 @@ class Optimizer(utils.WithStagedMethods):
         precon_damping=precon_damping,
         rho=rho,
         quad_model_change=quad_model_change,
-        scaled_grad_norm_sq=scaled_grad_norm_sq,
     )
 
     if self._use_step_rejection:
@@ -1352,6 +1358,8 @@ class Optimizer(utils.WithStagedMethods):
       stats["grad_norm"] = utils.norm(grads)
       stats["precon_grad_norm"] = utils.norm(preconditioned_gradient)
       stats["update_norm"] = utils.norm(delta)
+      stats["norm_constraint_factor"] = norm_constraint_factor
+      stats["norm_constraint"] = norm_constraint
 
     if self._include_per_param_norms_in_stats:
       stats.update(utils.per_parameter_norm(params, "param_norm"))
@@ -1364,8 +1372,6 @@ class Optimizer(utils.WithStagedMethods):
     if self._include_registered_loss_in_stats:
       assert aux is not None
       stats["loss_registered"] = aux.pop("loss_registered")
-      stats["loss_registered"] = utils.pmean_if_pmap(stats["loss_registered"],
-                                                     self.pmap_axis_name)
       stats["loss_registered_reldiff"] = (
           stats["loss_registered"] - loss) / loss
 
@@ -1651,6 +1657,9 @@ class Optimizer(utils.WithStagedMethods):
 
     del state
 
+    if func_args is None:
+      raise ValueError("When you have not provided `c_factor_v` you must "
+                       "provide `func_args`.")
     if self._mat_type_for_exact_quad_model == "fisher":
       c_factor_v = tuple(self._implicit.multiply_fisher_factor_transpose
                          (func_args, vi) for vi in vectors)

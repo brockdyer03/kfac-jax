@@ -1105,8 +1105,6 @@ class CategoricalLogitsNegativeLogProbLoss(DistributionNegativeLogProbLoss,
       vector: Sequence[Array]
   ) -> tuple[Array]:
 
-    assert len(vector) == 1
-
     probs = self._probs
 
     fisher_product = vector[0] * probs - probs * jnp.sum(
@@ -1130,8 +1128,6 @@ class CategoricalLogitsNegativeLogProbLoss(DistributionNegativeLogProbLoss,
       self,
       vector: Sequence[Array]
   ) -> Array:
-
-    assert len(vector) == 1
 
     probs = self._probs
 

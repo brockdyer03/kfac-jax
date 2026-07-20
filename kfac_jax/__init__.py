@@ -37,6 +37,7 @@ LossTag = layers_and_loss_tags.LossTag
 LayerTag = layers_and_loss_tags.LayerTag
 register_generic = layers_and_loss_tags.register_generic
 register_dense = layers_and_loss_tags.register_dense
+register_repeated_dense = layers_and_loss_tags.register_repeated_dense
 register_conv2d = layers_and_loss_tags.register_conv2d
 register_scale_and_shift = layers_and_loss_tags.register_scale_and_shift
 

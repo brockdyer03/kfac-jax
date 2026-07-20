@@ -153,6 +153,7 @@ class TestGraphMatcher(parameterized.TestCase):
           else:
             self.assertEqual(v1.aval.shape, v2.aval.shape)
             self.assertEqual(v1.aval.dtype, v2.aval.dtype)
+            self.assertEqual(v1.count, v2.count)
             vars_to_vars[v1] = v2
 
     # Match all others equations
